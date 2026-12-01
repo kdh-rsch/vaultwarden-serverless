@@ -14,6 +14,7 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  VAULTWARDEN_FEATURES: sqlite,s3
 
 jobs:
   check-upstream:
@@ -25,6 +26,8 @@ jobs:
       vw_version: ${{ steps.inspect.outputs.vw_version }}
       vw_digest: ${{ steps.inspect.outputs.vw_digest }}
       go_ver: ${{ steps.inspect.outputs.go_ver }}
+      go_docker_ver: ${{ steps.inspect.outputs.go_docker_ver }}
+      rust_ver: ${{ steps.inspect.outputs.rust_ver }}
       fingerprint: ${{ steps.inspect.outputs.fingerprint }}
 
     steps:
@@ -33,41 +36,63 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # 1. Fetch latest Vaultwarden Docker Hub digest & GitHub release version
-          VW_TOKEN=$(curl -s "https://auth.docker.io/token?service=registry.docker.io&scope=repository:vaultwarden/server:pull" | jq -r .token)
-          VW_DIGEST=$(curl -s -I -H "Authorization: Bearer $VW_TOKEN" -H "Accept: application/vnd.docker.distribution.manifest.v2+json" "https://registry-1.docker.io/v2/vaultwarden/server/manifests/latest" | grep -i "docker-content-digest:" | awk '{print $2}' | tr -d '\r\n')
-          echo "Vaultwarden latest digest: ${VW_DIGEST}"
-          echo "vw_digest=${VW_DIGEST}" >> "$GITHUB_OUTPUT"
-
-          VW_VER=$(curl -s -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/dani-garcia/vaultwarden/releases/latest | jq -r .tag_name | sed 's/^v//')
-          if [ "$VW_VER" = "null" ]; then
-            VW_VER=""
+          # 1. Fetch latest Vaultwarden GitHub release tag & matching Docker Hub digest
+          VW_VER=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/dani-garcia/vaultwarden/releases/latest | jq -r .tag_name | sed 's/^v//')
+          if [ -z "$VW_VER" ] || [ "$VW_VER" = "null" ]; then
+            VW_VER="1.37.5"
           fi
           echo "Vaultwarden latest version: ${VW_VER}"
           echo "vw_version=${VW_VER}" >> "$GITHUB_OUTPUT"
 
-          # 2. Fetch latest Litestream GitHub release tag
-          LS_TAG=$(curl -s -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/benbjohnson/litestream/releases/latest | jq -r .tag_name | sed 's/^v//')
+          VW_TOKEN=$(curl -fsSL "https://auth.docker.io/token?service=registry.docker.io&scope=repository:vaultwarden/server:pull" | jq -r .token)
+          VW_DIGEST=$(curl -fsSL -I \
+            -H "Authorization: Bearer $VW_TOKEN" \
+            -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json" \
+            "https://registry-1.docker.io/v2/vaultwarden/server/manifests/${VW_VER}" | grep -i "docker-content-digest:" | awk '{print $2}' | tr -d '\r\n' || true)
+          if [ -z "$VW_DIGEST" ]; then
+            VW_DIGEST=$(curl -fsSL -I \
+              -H "Authorization: Bearer $VW_TOKEN" \
+              -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json" \
+              "https://registry-1.docker.io/v2/vaultwarden/server/manifests/latest" | grep -i "docker-content-digest:" | awk '{print $2}' | tr -d '\r\n' || true)
+          fi
+          echo "Vaultwarden digest: ${VW_DIGEST}"
+          echo "vw_digest=${VW_DIGEST}" >> "$GITHUB_OUTPUT"
+
+          # 2. Resolve exact Rust toolchain pinned by Vaultwarden's rust-toolchain.toml
+          RUST_VER=$(curl -fsSL "https://raw.githubusercontent.com/dani-garcia/vaultwarden/${VW_VER}/rust-toolchain.toml" | sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
+          if [ -z "$RUST_VER" ]; then
+            RUST_VER="1.99.1"
+          fi
+          echo "Vaultwarden Rust toolchain: ${RUST_VER}"
+          echo "rust_ver=${RUST_VER}" >> "$GITHUB_OUTPUT"
+
+          # 3. Fetch latest Litestream GitHub release tag
+          LS_TAG=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/benbjohnson/litestream/releases/latest | jq -r .tag_name | sed 's/^v//')
           if [ -z "$LS_TAG" ] || [ "$LS_TAG" = "null" ]; then
-            LS_TAG="0.5.17"
+            LS_TAG="0.5.18"
           fi
           echo "Litestream latest version: ${LS_TAG}"
           echo "litestream_version=${LS_TAG}" >> "$GITHUB_OUTPUT"
 
-          # 3. Fetch latest stable Go version
-          GO_VER=$(curl -s "https://go.dev/dl/?mode=json" | jq -r '.[0].version')
-          echo "Go stable version: ${GO_VER}"
+          # 4. Fetch latest stable Go version
+          GO_VER=$(curl -fsSL "https://go.dev/dl/?mode=json" | jq -r '.[0].version')
+          if [ -z "$GO_VER" ] || [ "$GO_VER" = "null" ]; then
+            GO_VER="go1.27.4"
+          fi
+          GO_DOCKER_VER="${GO_VER#go}"
+          echo "Go stable version: ${GO_VER} (Docker tag: ${GO_DOCKER_VER})"
           echo "go_ver=${GO_VER}" >> "$GITHUB_OUTPUT"
+          echo "go_docker_ver=${GO_DOCKER_VER}" >> "$GITHUB_OUTPUT"
 
-          # 4. Generate combined upstream fingerprint
-          FP=$(echo -n "${VW_DIGEST}|ls:${LS_TAG}|go:${GO_VER}" | sha256sum | cut -d' ' -f1)
+          # 5. Generate combined upstream fingerprint
+          FP=$(echo -n "vw:${VW_VER}|${VW_DIGEST}|ls:${LS_TAG}|go:${GO_VER}|rust:${RUST_VER}|features:${VAULTWARDEN_FEATURES}" | sha256sum | cut -d' ' -f1)
           echo "Upstream Fingerprint: ${FP}"
           echo "fingerprint=${FP}" >> "$GITHUB_OUTPUT"
 
       - name: Restore Upstream Fingerprint Cache
         if: github.event_name == 'schedule'
         id: cache-check
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: /tmp/upstream-fingerprint.txt
           key: upstream-fp-${{ steps.inspect.outputs.fingerprint }}
@@ -79,7 +104,7 @@ jobs:
             echo "Push or manual trigger -> Proceeding with build."
             echo "needs_build=true" >> "$GITHUB_OUTPUT"
           elif [ "${{ steps.cache-check.outputs.cache-hit }}" == "true" ]; then
-            echo "No upstream updates detected across Vaultwarden, Litestream, or Go. Skipping build."
+            echo "No upstream updates detected across Vaultwarden, Rust, Litestream, or Go. Skipping build."
             echo "needs_build=false" >> "$GITHUB_OUTPUT"
           else
             echo "Upstream change detected! Triggering automated rebuild."
@@ -87,32 +112,31 @@ jobs:
           fi
 
   test:
-    name: Run Unit Tests
+    name: Run Unit Tests & Build Verification
     needs: check-upstream
     if: needs.check-upstream.outputs.needs_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go (Latest Stable)
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: 'stable'
           cache: true
 
-      - name: Run Go Unit Tests
-        run: go test -v ./...
+      - name: Run Unit Tests, Shell Checks & Static Compilation Verification
+        run: ./build.sh --test-only
 
-      - name: Run Release Script Unit Tests
-        run: python3 -m unittest discover -s .github/scripts -p "test_*.py" -v
-
-      - name: Verify CGO-Free Static Compilation
+      - name: Verify Build Script Dry-Run
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/supervisor-amd64 ./cmd/supervisor
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/supervisor-arm64 ./cmd/supervisor
-          file /tmp/supervisor-amd64 | grep "statically linked"
-          file /tmp/supervisor-arm64 | grep "statically linked"
+          ./build.sh --dry-run --skip-tests \
+            --vw-version "${{ needs.check-upstream.outputs.vw_version }}" \
+            --rust-version "${{ needs.check-upstream.outputs.rust_ver }}" \
+            --litestream-version "${{ needs.check-upstream.outputs.litestream_version }}" \
+            --go-version "${{ needs.check-upstream.outputs.go_docker_ver }}" \
+            --push
 
   build-and-push:
     name: Build & Publish Container (GHCR)
@@ -125,16 +149,16 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -153,7 +177,7 @@ jobs:
 
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -164,13 +188,17 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           build-args: |
+            VAULTWARDEN_VERSION=${{ needs.check-upstream.outputs.vw_version }}
+            VAULTWARDEN_FEATURES=${{ env.VAULTWARDEN_FEATURES }}
             LITESTREAM_VERSION=${{ needs.check-upstream.outputs.litestream_version }}
+            GO_VERSION=${{ needs.check-upstream.outputs.go_docker_ver }}
+            RUST_VERSION=${{ needs.check-upstream.outputs.rust_ver }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
@@ -186,7 +214,9 @@ jobs:
           LITESTREAM_VERSION: ${{ needs.check-upstream.outputs.litestream_version }}
           VAULTWARDEN_VERSION: ${{ needs.check-upstream.outputs.vw_version }}
           VAULTWARDEN_DIGEST: ${{ needs.check-upstream.outputs.vw_digest }}
+          VAULTWARDEN_FEATURES: ${{ env.VAULTWARDEN_FEATURES }}
           GO_VERSION: ${{ needs.check-upstream.outputs.go_ver }}
+          RUST_VERSION: ${{ needs.check-upstream.outputs.rust_ver }}
           UPSTREAM_FINGERPRINT: ${{ needs.check-upstream.outputs.fingerprint }}
         run: |
           python3 .github/scripts/create_release.py
@@ -199,7 +229,7 @@ jobs:
 
       - name: Save Upstream Fingerprint Cache
         if: github.event_name == 'schedule'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: /tmp/upstream-fingerprint.txt
           key: upstream-fp-${{ needs.check-upstream.outputs.fingerprint }}

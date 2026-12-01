@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -76,6 +77,69 @@ func DetermineRegion(endpoint, explicitRegion string) string {
 
 	// Default fallback
 	return "us-east-1"
+}
+
+// BuildOpenDALS3URI constructs a Vaultwarden/Apache OpenDAL compatible s3:// URI
+// pointing to a subpath inside the given bucket, with endpoint, region, addressing
+// style, and storage class encoded as query parameters.
+// Credentials are intentionally omitted from the URI and supplied via AWS_* env vars
+// to avoid accidental exposure in logs or diagnostics.
+func BuildOpenDALS3URI(bucket, endpoint, explicitRegion, subpath, storageClass string, virtualHostStyle bool) string {
+	bucket = strings.TrimSpace(bucket)
+	_, baseURL := CleanEndpoint(endpoint)
+	region := DetermineRegion(endpoint, explicitRegion)
+
+	cleanSubpath := strings.Trim(path.Clean("/"+strings.TrimSpace(subpath)), "/")
+	uriBase := "s3://" + bucket
+	if cleanSubpath != "" {
+		uriBase += "/" + cleanSubpath
+	}
+
+	q := url.Values{}
+	if baseURL != "" {
+		q.Set("endpoint", baseURL)
+	}
+	if region != "" {
+		q.Set("region", region)
+	}
+	q.Set("enable_virtual_host_style", strconv.FormatBool(virtualHostStyle))
+	if sc := strings.TrimSpace(storageClass); sc != "" {
+		q.Set("default_storage_class", sc)
+	}
+
+	return uriBase + "?" + q.Encode()
+}
+
+// S3ConnectSrcOrigin returns the HTTPS origin (https://<host>) used by presigned S3
+// download URLs for Vaultwarden's Content-Security-Policy ALLOWED_CONNECT_SRC header.
+// Returns an empty string for non-HTTPS endpoints (Vaultwarden only permits https:// entries).
+func S3ConnectSrcOrigin(bucket, endpoint, explicitRegion string, virtualHostStyle bool) string {
+	_, baseURL := CleanEndpoint(endpoint)
+	if !strings.HasPrefix(baseURL, "https://") {
+		return ""
+	}
+
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+
+	host := u.Host
+	if strings.EqualFold(host, "s3.amazonaws.com") {
+		if region := DetermineRegion(endpoint, explicitRegion); region != "" {
+			host = "s3." + region + ".amazonaws.com"
+		}
+	}
+
+	bucket = strings.TrimSpace(bucket)
+	if virtualHostStyle && bucket != "" {
+		bucketPrefix := strings.ToLower(bucket) + "."
+		if !strings.HasPrefix(strings.ToLower(host), bucketPrefix) {
+			host = bucket + "." + host
+		}
+	}
+
+	return "https://" + host
 }
 
 // NewS3Client creates a new S3 client configured for AWS SigV4.

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -178,6 +179,140 @@ func TestS3Client_ListObjectsV2(t *testing.T) {
 
 	if len(keys) != 2 || keys[0] != "vaultwarden/rsa_key.pem.enc" || keys[1] != "vaultwarden/test.db" {
 		t.Errorf("unexpected keys returned: %v", keys)
+	}
+}
+
+func TestBuildOpenDALS3URI(t *testing.T) {
+	tests := []struct {
+		name             string
+		bucket           string
+		endpoint         string
+		region           string
+		subpath          string
+		storageClass     string
+		virtualHostStyle bool
+		wantPath         string
+		wantEndpoint     string
+		wantRegion       string
+		wantVHost        string
+		wantClass        string
+	}{
+		{
+			name:             "Backblaze B2 default subpath",
+			bucket:           "my-vault",
+			endpoint:         "s3.us-west-004.backblazeb2.com",
+			region:           "",
+			subpath:          "/vaultwarden-storage/attachments/",
+			storageClass:     "STANDARD",
+			virtualHostStyle: false,
+			wantPath:         "/vaultwarden-storage/attachments",
+			wantEndpoint:     "https://s3.us-west-004.backblazeb2.com",
+			wantRegion:       "us-west-004",
+			wantVHost:        "false",
+			wantClass:        "STANDARD",
+		},
+		{
+			name:             "Cloudflare R2 sends",
+			bucket:           "r2-vault",
+			endpoint:         "https://acct123.r2.cloudflarestorage.com/",
+			region:           "",
+			subpath:          "vaultwarden-storage/sends",
+			storageClass:     "STANDARD",
+			virtualHostStyle: false,
+			wantPath:         "/vaultwarden-storage/sends",
+			wantEndpoint:     "https://acct123.r2.cloudflarestorage.com",
+			wantRegion:       "auto",
+			wantVHost:        "false",
+			wantClass:        "STANDARD",
+		},
+		{
+			name:             "AWS S3 virtual host style and intelligent tiering",
+			bucket:           "aws-vault",
+			endpoint:         "s3.ap-northeast-2.amazonaws.com",
+			region:           "ap-northeast-2",
+			subpath:          "prod/vaultwarden-storage/config.json",
+			storageClass:     "INTELLIGENT_TIERING",
+			virtualHostStyle: true,
+			wantPath:         "/prod/vaultwarden-storage/config.json",
+			wantEndpoint:     "https://s3.ap-northeast-2.amazonaws.com",
+			wantRegion:       "ap-northeast-2",
+			wantVHost:        "true",
+			wantClass:        "INTELLIGENT_TIERING",
+		},
+		{
+			name:             "HTTP local MinIO empty subpath",
+			bucket:           "local-bucket",
+			endpoint:         "http://127.0.0.1:9000",
+			region:           "",
+			subpath:          "/",
+			storageClass:     "",
+			virtualHostStyle: false,
+			wantPath:         "",
+			wantEndpoint:     "http://127.0.0.1:9000",
+			wantRegion:       "us-east-1",
+			wantVHost:        "false",
+			wantClass:        "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := BuildOpenDALS3URI(tt.bucket, tt.endpoint, tt.region, tt.subpath, tt.storageClass, tt.virtualHostStyle)
+			parsed, err := url.Parse(raw)
+			if err != nil {
+				t.Fatalf("failed to parse URI %q: %v", raw, err)
+			}
+			if parsed.Scheme != "s3" {
+				t.Errorf("scheme = %q, want s3", parsed.Scheme)
+			}
+			if parsed.Host != tt.bucket {
+				t.Errorf("bucket = %q, want %q", parsed.Host, tt.bucket)
+			}
+			if parsed.Path != tt.wantPath {
+				t.Errorf("path = %q, want %q", parsed.Path, tt.wantPath)
+			}
+			q := parsed.Query()
+			if got := q.Get("endpoint"); got != tt.wantEndpoint {
+				t.Errorf("endpoint = %q, want %q", got, tt.wantEndpoint)
+			}
+			if got := q.Get("region"); got != tt.wantRegion {
+				t.Errorf("region = %q, want %q", got, tt.wantRegion)
+			}
+			if got := q.Get("enable_virtual_host_style"); got != tt.wantVHost {
+				t.Errorf("enable_virtual_host_style = %q, want %q", got, tt.wantVHost)
+			}
+			if got := q.Get("default_storage_class"); got != tt.wantClass {
+				t.Errorf("default_storage_class = %q, want %q", got, tt.wantClass)
+			}
+			if q.Get("access_key_id") != "" || q.Get("secret_access_key") != "" {
+				t.Errorf("URI must not embed credentials: %q", raw)
+			}
+		})
+	}
+}
+
+func TestS3ConnectSrcOrigin(t *testing.T) {
+	tests := []struct {
+		bucket           string
+		endpoint         string
+		region           string
+		virtualHostStyle bool
+		want             string
+	}{
+		{"my-vault", "s3.us-west-004.backblazeb2.com", "", false, "https://s3.us-west-004.backblazeb2.com"},
+		{"my-vault", "s3.us-west-004.backblazeb2.com", "", true, "https://my-vault.s3.us-west-004.backblazeb2.com"},
+		{"r2-vault", "https://acct.r2.cloudflarestorage.com/", "", false, "https://acct.r2.cloudflarestorage.com"},
+		{"aws-vault", "s3.amazonaws.com", "ap-northeast-2", false, "https://s3.ap-northeast-2.amazonaws.com"},
+		{"aws-vault", "s3.amazonaws.com", "ap-northeast-2", true, "https://aws-vault.s3.ap-northeast-2.amazonaws.com"},
+		{"local-vault", "http://127.0.0.1:9000", "us-east-1", false, ""},
+	}
+
+	for _, tt := range tests {
+		got := S3ConnectSrcOrigin(tt.bucket, tt.endpoint, tt.region, tt.virtualHostStyle)
+		if got != tt.want {
+			t.Errorf("S3ConnectSrcOrigin(%q, %q, %q, %v) = %q, want %q",
+				tt.bucket, tt.endpoint, tt.region, tt.virtualHostStyle, got, tt.want)
+		}
 	}
 }
 

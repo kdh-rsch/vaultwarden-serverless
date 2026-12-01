@@ -1,0 +1,15 @@
+.git
+.github
+.gitignore
+docs
+*.md
+*.sh
+bin
+data
+*.sqlite3*
+*.pem
+.env
+__pycache__
+*.py[cod]
+*.test
+*.out

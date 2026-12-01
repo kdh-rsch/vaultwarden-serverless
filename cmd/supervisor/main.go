@@ -52,6 +52,10 @@ type Config struct {
 	ProjectID              string
 	WebsocketEnabled       bool
 	WebsocketDisabledCode  int
+	S3StorageEnabled       bool
+	S3StoragePath          string
+	S3StorageClass         string
+	S3VirtualHostStyle     bool
 }
 
 // SyncResult represents the machine-readable JSON output of 'litestream sync -json'.
@@ -67,6 +71,22 @@ func getEnvOrDefault(key, defaultValue string) string {
 		return val
 	}
 	return defaultValue
+}
+
+func parseBoolOrDefault(key string, defaultValue bool) bool {
+	val := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	if val == "" {
+		return defaultValue
+	}
+	switch val {
+	case "true", "1", "yes", "on":
+		return true
+	case "false", "0", "no", "off":
+		return false
+	default:
+		slog.Warn("invalid boolean format, falling back to default", "component", "supervisor", "key", key, "value", val, "default", defaultValue)
+		return defaultValue
+	}
 }
 
 func parseDurationOrDefault(key, defaultValue string) string {
@@ -198,6 +218,10 @@ func loadConfig() (*Config, error) {
 		InternalPort:           getEnvOrDefault("INTERNAL_PORT", "8081"),
 		WebsocketEnabled:       websocketEnabled,
 		WebsocketDisabledCode:  wsDisabledCode,
+		S3StorageEnabled:       parseBoolOrDefault("S3_STORAGE_ENABLED", true),
+		S3StoragePath:          strings.Trim(path.Clean("/"+getEnvOrDefault("S3_STORAGE_PATH", "vaultwarden-storage")), "/"),
+		S3StorageClass:         getEnvOrDefault("S3_STORAGE_CLASS", "STANDARD"),
+		S3VirtualHostStyle:     parseBoolOrDefault("S3_VIRTUAL_HOST_STYLE", false),
 		ProjectID: func() string {
 			for _, k := range []string{"GCP_PROJECT", "GOOGLE_CLOUD_PROJECT", "PROJECT_ID"} {
 				if v := strings.TrimSpace(os.Getenv(k)); v != "" {
@@ -617,6 +641,143 @@ func gracefulShutdown(cfg *Config, vwCmd *exec.Cmd, vwDone <-chan error, lsCmd *
 	return exitCode
 }
 
+func getEnvValueFromSlice(env []string, key string) (string, bool) {
+	prefix := key + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if strings.HasPrefix(env[i], prefix) {
+			return env[i][len(prefix):], true
+		}
+	}
+	return "", false
+}
+
+func setEnvInSlice(env []string, key, value string) []string {
+	prefix := key + "="
+	entry := prefix + value
+	replaced := false
+	result := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			if !replaced {
+				result = append(result, entry)
+				replaced = true
+			}
+			continue
+		}
+		result = append(result, kv)
+	}
+	if !replaced {
+		result = append(result, entry)
+	}
+	return result
+}
+
+func joinS3Subpath(base, child string) string {
+	base = strings.Trim(strings.TrimSpace(base), "/")
+	child = strings.Trim(strings.TrimSpace(child), "/")
+	if base == "" {
+		return child
+	}
+	if child == "" {
+		return base
+	}
+	return base + "/" + child
+}
+
+// buildVaultwardenEnv prepares the child environment for Vaultwarden, enforcing loopback
+// routing and configuring native S3 storage (Apache OpenDAL) under a bucket subpath by default.
+// User-provided overrides (ATTACHMENTS_FOLDER, SENDS_FOLDER, CONFIG_FILE, AWS_*, etc.) are preserved.
+func buildVaultwardenEnv(baseEnv []string, cfg *Config) ([]string, map[string]string) {
+	env := append([]string(nil), baseEnv...)
+	summary := make(map[string]string)
+
+	// Always route Vaultwarden to internal loopback port and extract real client IP from proxy
+	env = setEnvInSlice(env, "ROCKET_PORT", cfg.InternalPort)
+	env = setEnvInSlice(env, "ROCKET_ADDRESS", "127.0.0.1")
+	env = setEnvInSlice(env, "IP_HEADER", "X-Real-IP")
+
+	// Keep SQLite database URL aligned with Litestream DB_PATH unless explicitly overridden
+	if cfg.DBPath != "" {
+		if existing, ok := getEnvValueFromSlice(env, "DATABASE_URL"); !ok || strings.TrimSpace(existing) == "" {
+			env = setEnvInSlice(env, "DATABASE_URL", "sqlite://"+cfg.DBPath)
+		}
+	}
+
+	if !cfg.S3StorageEnabled || cfg.ReplicaBucket == "" || cfg.ReplicaEndpoint == "" {
+		return env, summary
+	}
+
+	region := DetermineRegion(cfg.ReplicaEndpoint, cfg.ReplicaRegion)
+
+	// Inject AWS SDK credentials for Vaultwarden's OpenDALS3CredentialProvider if not already set
+	if existing, ok := getEnvValueFromSlice(env, "AWS_ACCESS_KEY_ID"); !ok || strings.TrimSpace(existing) == "" {
+		if cfg.LitestreamAccessKeyID != "" {
+			env = setEnvInSlice(env, "AWS_ACCESS_KEY_ID", cfg.LitestreamAccessKeyID)
+		}
+	}
+	if existing, ok := getEnvValueFromSlice(env, "AWS_SECRET_ACCESS_KEY"); !ok || strings.TrimSpace(existing) == "" {
+		if cfg.LitestreamSecretKey != "" {
+			env = setEnvInSlice(env, "AWS_SECRET_ACCESS_KEY", cfg.LitestreamSecretKey)
+		}
+	}
+	if existing, ok := getEnvValueFromSlice(env, "AWS_REGION"); !ok || strings.TrimSpace(existing) == "" {
+		if region != "" {
+			env = setEnvInSlice(env, "AWS_REGION", region)
+		}
+	}
+
+	storageBase := strings.Trim(cfg.S3StoragePath, "/")
+	storageTargets := []struct {
+		envKey     string
+		childPath  string
+		summaryKey string
+	}{
+		{"ATTACHMENTS_FOLDER", "attachments", "attachments_folder"},
+		{"SENDS_FOLDER", "sends", "sends_folder"},
+		{"CONFIG_FILE", "config.json", "config_file"},
+	}
+
+	for _, target := range storageTargets {
+		if existing, ok := getEnvValueFromSlice(env, target.envKey); !ok || strings.TrimSpace(existing) == "" {
+			uri := BuildOpenDALS3URI(
+				cfg.ReplicaBucket,
+				cfg.ReplicaEndpoint,
+				region,
+				joinS3Subpath(storageBase, target.childPath),
+				cfg.S3StorageClass,
+				cfg.S3VirtualHostStyle,
+			)
+			env = setEnvInSlice(env, target.envKey, uri)
+			summary[target.summaryKey] = uri
+		}
+	}
+
+	// Ensure Web Vault CSP connect-src permits direct presigned downloads from the HTTPS S3 endpoint
+	attVal, _ := getEnvValueFromSlice(env, "ATTACHMENTS_FOLDER")
+	sendVal, _ := getEnvValueFromSlice(env, "SENDS_FOLDER")
+	if strings.HasPrefix(strings.TrimSpace(attVal), "s3://") || strings.HasPrefix(strings.TrimSpace(sendVal), "s3://") {
+		if origin := S3ConnectSrcOrigin(cfg.ReplicaBucket, cfg.ReplicaEndpoint, region, cfg.S3VirtualHostStyle); origin != "" {
+			existingCSP, _ := getEnvValueFromSlice(env, "ALLOWED_CONNECT_SRC")
+			fields := strings.Fields(existingCSP)
+			present := false
+			for _, f := range fields {
+				if strings.EqualFold(f, origin) {
+					present = true
+					break
+				}
+			}
+			if !present {
+				fields = append(fields, origin)
+				updatedCSP := strings.Join(fields, " ")
+				env = setEnvInSlice(env, "ALLOWED_CONNECT_SRC", updatedCSP)
+				summary["allowed_connect_src"] = updatedCSP
+			}
+		}
+	}
+
+	return env, summary
+}
+
 func runDualProcess(ctx context.Context, cfg *Config, proxy *ReverseProxyServer) int {
 	// Clean up stale socket file if it exists
 	_ = os.Remove(cfg.SocketPath)
@@ -674,12 +835,22 @@ func runDualProcess(ctx context.Context, cfg *Config, proxy *ReverseProxyServer)
 		_ = stopProcess(lsCmd, lsDone, syscall.SIGTERM, 2*time.Second)
 		return 1
 	}
-	// Route Vaultwarden to internal loopback port and configure client IP extraction
-	vwCmd.Env = append(os.Environ(),
-		fmt.Sprintf("ROCKET_PORT=%s", cfg.InternalPort),
-		"ROCKET_ADDRESS=127.0.0.1",
-		"IP_HEADER=X-Real-IP",
-	)
+	// Route Vaultwarden to internal loopback port, configure client IP extraction,
+	// and wire native OpenDAL S3 storage under the configured bucket subpath.
+	vwEnv, s3Summary := buildVaultwardenEnv(os.Environ(), cfg)
+	vwCmd.Env = vwEnv
+	if len(s3Summary) > 0 {
+		slog.Info("configured Vaultwarden native S3 storage",
+			"component", "supervisor",
+			"storage_path", cfg.S3StoragePath,
+			"storage_class", cfg.S3StorageClass,
+			"virtual_host_style", cfg.S3VirtualHostStyle,
+			"attachments_folder", s3Summary["attachments_folder"],
+			"sends_folder", s3Summary["sends_folder"],
+			"config_file", s3Summary["config_file"],
+			"allowed_connect_src", s3Summary["allowed_connect_src"],
+		)
+	}
 
 	if err := vwCmd.Start(); err != nil {
 		slog.Error("failed to start Vaultwarden", "component", "supervisor", "error", err)
@@ -851,6 +1022,7 @@ func main() {
 
 	slog.Info("configuration loaded successfully", "component", "supervisor",
 		"bucket", cfg.ReplicaBucket, "endpoint", cfg.ReplicaEndpoint, "db_path", cfg.DBPath,
+		"replica_path", cfg.ReplicaPath, "s3_storage_enabled", cfg.S3StorageEnabled, "s3_storage_path", cfg.S3StoragePath,
 		"public_port", cfg.PublicPort, "internal_port", cfg.InternalPort,
 		"sync_interval", cfg.SyncInterval, "snapshot_interval", cfg.SnapshotInterval,
 		"startup_timeout", cfg.StartupTimeout.String(), "shutdown_timeout", cfg.ShutdownTimeoutSeconds.String(),

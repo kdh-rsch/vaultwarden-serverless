@@ -17,6 +17,7 @@ Self-hosted [Vaultwarden](https://github.com/dani-garcia/vaultwarden) on **Googl
 - **Unified Structured slog & Cloud Trace:** Parses and correlates logs from Vaultwarden, Litestream, and the Supervisor into unified JSON `slog` entries for Google Cloud Logging, integrating `logging.googleapis.com/trace` from `X-Cloud-Trace-Context`.
 - **Client IP Sanitization (XFF):** Sanitizes `X-Forwarded-For` and sets clean `X-Real-IP` headers so Vaultwarden rate-limiting and brute-force protection receive accurate client IPs without proxy hop confusion.
 - **Persistent Sessions (Zero-Config RSA):** Generates a 2048-bit RSA key on initial boot, encrypts it via AES-256-GCM, and persists it in your S3 bucket. Mobile and browser extension sessions stay logged in across cold starts without manual key configuration.
+- **Native S3 File Storage (Apache OpenDAL):** Builds Vaultwarden from source with `--features sqlite,s3` and automatically configures `ATTACHMENTS_FOLDER`, `SENDS_FOLDER`, and `CONFIG_FILE` under an S3 subpath (`vaultwarden-storage/...`) in your existing bucket. Attachments, Bitwarden Sends, and `/admin` settings persist across scale-to-zero with direct presigned downloads and automatic CSP `ALLOWED_CONNECT_SRC` injection.
 - **Static Supervisor Binary:** Supervisor is compiled with `CGO_ENABLED=0` using the latest stable Go toolchain with zero external runtime dependencies.
 
 ---
@@ -31,7 +32,7 @@ flowchart TD
         Supervisor["Go Supervisor & Reverse Proxy (PID 1 :8080)"]
         S3Client["Built-in S3 Client (SigV4)"]
         Litestream["Litestream Daemon"]
-        Vaultwarden["Vaultwarden Server (Loopback :8081)"]
+        Vaultwarden["Vaultwarden Server (sqlite,s3 / Loopback :8081)"]
         SQLite["/data/db.sqlite3 (WAL Mode)"]
         LocalRSA["/data/rsa_key.pem (0600)"]
         Socket["/tmp/litestream.sock (IPC)"]
@@ -40,7 +41,7 @@ flowchart TD
         Supervisor -->|2. Sync encrypted RSA key| S3Client
         S3Client <-->|AES-256-GCM Decrypt/Encrypt| LocalRSA
         Supervisor -->|3. Start daemon| Litestream
-        Supervisor -->|4. Start Vaultwarden on 127.0.0.1:8081| Vaultwarden
+        Supervisor -->|4. Start Vaultwarden + OpenDAL S3 env| Vaultwarden
         Supervisor -->|"5. Reverse Proxy (XFF / Trace / Draining)"| Vaultwarden
         Supervisor -.->|IPC Control & Sync| Socket
         Litestream -.->|Bind Control Socket| Socket
@@ -49,7 +50,8 @@ flowchart TD
     end
 
     RemoteS3[("S3 Storage (Backblaze B2 / Cloudflare R2 / AWS S3)")]
-    S3Client <-->|rsa_key.pem.enc| RemoteS3
+    S3Client <-->|vaultwarden-db/rsa_key.pem.enc| RemoteS3
+    Vaultwarden <-->|"OpenDAL S3 (vaultwarden-storage/attachments, sends, config.json)"| RemoteS3
 ```
 
 ---
@@ -130,6 +132,26 @@ gcloud run services update-traffic vaultwarden \
 | `RSA_PASSPHRASE` | `""` | Passphrase used to derive the AES-256-GCM encryption key for the backup `rsa_key.pem.enc` in S3. If omitted, it is automatically derived from `LITESTREAM_SECRET_ACCESS_KEY`. |
 | `RSA_PRIVATE_KEY_PEM` | `""` | Optional pre-existing 2048-bit RSA private key in PEM format. If not provided, a new key is generated on first run and backed up to S3. |
 
+### Native S3 File Storage (Optional — Enabled by Default)
+
+Vaultwarden is compiled with Apache OpenDAL S3 support (`--features sqlite,s3`). By default, the Supervisor automatically points Vaultwarden's persistent file paths to a subpath inside `REPLICA_BUCKET` using your existing `REPLICA_ENDPOINT` and `LITESTREAM_*` credentials (no credentials are ever embedded in `s3://` URIs):
+
+- `ATTACHMENTS_FOLDER` → `s3://<REPLICA_BUCKET>/<S3_STORAGE_PATH>/attachments?...`
+- `SENDS_FOLDER` → `s3://<REPLICA_BUCKET>/<S3_STORAGE_PATH>/sends?...`
+- `CONFIG_FILE` → `s3://<REPLICA_BUCKET>/<S3_STORAGE_PATH>/config.json?...`
+
+Explicitly setting `ATTACHMENTS_FOLDER`, `SENDS_FOLDER`, `CONFIG_FILE`, or `AWS_*` overrides these defaults. `ICON_CACHE_FOLDER` and `TMP_FOLDER` intentionally remain local (`/data/...`) to avoid S3 API request overhead.
+
+| Variable | Default | Description |
+|---|---|---|
+| `S3_STORAGE_ENABLED` | `true` | Automatically configures Vaultwarden native S3 storage for attachments, sends, and `/admin` `config.json`. Set to `false` to keep files on local ephemeral disk. |
+| `S3_STORAGE_PATH` | `vaultwarden-storage` | Subpath prefix inside `REPLICA_BUCKET` for persistent files (kept separate from `REPLICA_PATH` used by Litestream). |
+| `S3_STORAGE_CLASS` | `STANDARD` | S3 storage class header passed to OpenDAL (`STANDARD` works on B2, R2, MinIO, and AWS S3; AWS S3 users may set `INTELLIGENT_TIERING`). |
+| `S3_VIRTUAL_HOST_STYLE` | `false` | Uses path-style addressing (`false`) by default for universal B2/R2/MinIO/AWS compatibility. Set `true` for virtual-hosted-style endpoints. |
+
+> [!TIP]
+> For downloading attachments or Sends directly from the **Web Vault** in a browser, configure a CORS rule on your S3 bucket allowing `GET` requests from your `DOMAIN` origin. The Supervisor automatically appends your HTTPS S3 endpoint to `ALLOWED_CONNECT_SRC` for CSP compliance. See [Operations Guide](docs/OPERATIONS.md#8-data-durability--native-s3-file-storage) for CORS examples.
+
 ### Replication & Supervisor (Optional)
 
 | Variable | Default | Description |
@@ -201,11 +223,31 @@ For complete runbooks, disaster recovery procedures, and operational guides, see
 - **[Decrypting Remote RSA Keys Locally](docs/OPERATIONS.md#4-decrypting-remote-rsa-keys-locally)**: Python script to decrypt `rsa_key.pem.enc` on your workstation.
 - **[WebAuthn, Passkeys & Custom Domains](docs/OPERATIONS.md#5-webauthn-passkeys--custom-domains)**: Setting `DOMAIN` prior to registering hardware security keys.
 - **[Safe Zero-Conflict Deployments](docs/OPERATIONS.md#6-safe-zero-conflict-deployments)**: Deploying revisions without overlapping Litestream writers.
-- **[Ephemeral Storage Notice](docs/OPERATIONS.md#8-data-durability--ephemeral-storage-limitations)**: Reminders regarding file attachments on ephemeral serverless disks.
+- **[Native S3 File Storage & Bucket CORS](docs/OPERATIONS.md#8-data-durability--native-s3-file-storage)**: Bucket layout, durability guarantees, presigned downloads, and CORS setup for Web Vault.
 - **[Admin Token Security (Argon2)](docs/OPERATIONS.md#9-admin-token-security--argon2-phc-hashes)**: Hardening the `/admin` portal with cryptographic Argon2id PHC hashes.
 - **[Subpath / Subdir Deployment](docs/OPERATIONS.md#10-subpath--subdir-deployment-defense-in-depth)**: Hosting Vaultwarden under an obscure path to hide from public scanners.
 - **[Strict Host Validation](docs/OPERATIONS.md#11-strict-host-validation--scanner-mitigation)**: Blocking raw IP and unauthorized host requests with 403 Forbidden.
 - **[Non-Root Security](docs/OPERATIONS.md#12-non-root-container-security)**: Unprivileged UID 1000 container isolation and automatic access token log redaction.
+
+---
+
+## Building Locally
+
+Use [`build.sh`](build.sh) to run unit tests, inspect upstream versions, or build the container image (compiling Vaultwarden from source with `--features sqlite,s3` via Docker Buildx):
+
+```bash
+# Check pinned Dockerfile versions against latest upstream releases
+./build.sh --check-versions
+
+# Run Go & Python unit tests + static cross-compilation checks (no Docker required)
+./build.sh --test-only
+
+# Build a local host-architecture container image (reproducible pinned versions)
+./build.sh
+
+# Resolve latest upstream Vaultwarden, Rust, Litestream, and Go versions and push multi-arch
+./build.sh --latest --image ghcr.io/YOUR_GITHUB_ID/vaultwarden-serverless --push
+```
 
 ---
 

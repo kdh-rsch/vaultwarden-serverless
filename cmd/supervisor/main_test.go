@@ -71,6 +71,195 @@ func TestLoadConfig_Success(t *testing.T) {
 	if cfg.StartupTimeout != 30*time.Second {
 		t.Errorf("expected StartupTimeout=30s, got %v", cfg.StartupTimeout)
 	}
+	if !cfg.S3StorageEnabled {
+		t.Errorf("expected S3StorageEnabled=true by default, got false")
+	}
+	if cfg.S3StoragePath != "vaultwarden-storage" {
+		t.Errorf("expected S3StoragePath=vaultwarden-storage, got %q", cfg.S3StoragePath)
+	}
+	if cfg.S3StorageClass != "STANDARD" {
+		t.Errorf("expected S3StorageClass=STANDARD, got %q", cfg.S3StorageClass)
+	}
+	if cfg.S3VirtualHostStyle {
+		t.Errorf("expected S3VirtualHostStyle=false by default, got true")
+	}
+}
+
+func TestLoadConfig_S3StorageOptions(t *testing.T) {
+	t.Setenv("REPLICA_BUCKET", "my-bucket")
+	t.Setenv("REPLICA_ENDPOINT", "s3.us-west-004.backblazeb2.com")
+	t.Setenv("LITESTREAM_ACCESS_KEY_ID", "key123")
+	t.Setenv("LITESTREAM_SECRET_ACCESS_KEY", "secret456")
+
+	t.Setenv("S3_STORAGE_ENABLED", "false")
+	t.Setenv("S3_STORAGE_PATH", "/custom/prefix/files/")
+	t.Setenv("S3_STORAGE_CLASS", "INTELLIGENT_TIERING")
+	t.Setenv("S3_VIRTUAL_HOST_STYLE", "true")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.S3StorageEnabled {
+		t.Errorf("expected S3StorageEnabled=false, got true")
+	}
+	if cfg.S3StoragePath != "custom/prefix/files" {
+		t.Errorf("expected S3StoragePath=custom/prefix/files, got %q", cfg.S3StoragePath)
+	}
+	if cfg.S3StorageClass != "INTELLIGENT_TIERING" {
+		t.Errorf("expected S3StorageClass=INTELLIGENT_TIERING, got %q", cfg.S3StorageClass)
+	}
+	if !cfg.S3VirtualHostStyle {
+		t.Errorf("expected S3VirtualHostStyle=true, got false")
+	}
+
+	// Invalid boolean falls back to defaults
+	t.Setenv("S3_STORAGE_ENABLED", "not-a-bool")
+	t.Setenv("S3_VIRTUAL_HOST_STYLE", "invalid")
+	cfgFallback, err := loadConfig()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfgFallback.S3StorageEnabled {
+		t.Errorf("expected invalid S3_STORAGE_ENABLED to fall back to true")
+	}
+	if cfgFallback.S3VirtualHostStyle {
+		t.Errorf("expected invalid S3_VIRTUAL_HOST_STYLE to fall back to false")
+	}
+}
+
+func TestBuildVaultwardenEnv_DefaultNativeS3(t *testing.T) {
+	cfg := &Config{
+		ReplicaBucket:         "my-vault-bucket",
+		ReplicaEndpoint:       "s3.us-west-004.backblazeb2.com",
+		LitestreamAccessKeyID: "b2-key-id",
+		LitestreamSecretKey:   "b2-secret-key",
+		DBPath:                "/data/db.sqlite3",
+		InternalPort:          "8081",
+		S3StorageEnabled:      true,
+		S3StoragePath:         "vaultwarden-storage",
+		S3StorageClass:        "STANDARD",
+		S3VirtualHostStyle:    false,
+	}
+
+	env, summary := buildVaultwardenEnv([]string{"PATH=/usr/bin"}, cfg)
+
+	check := func(key, want string) {
+		t.Helper()
+		got, ok := getEnvValueFromSlice(env, key)
+		if !ok {
+			t.Errorf("missing env var %s", key)
+			return
+		}
+		if got != want {
+			t.Errorf("%s = %q, want %q", key, got, want)
+		}
+	}
+
+	check("ROCKET_PORT", "8081")
+	check("ROCKET_ADDRESS", "127.0.0.1")
+	check("IP_HEADER", "X-Real-IP")
+	check("DATABASE_URL", "sqlite:///data/db.sqlite3")
+	check("AWS_ACCESS_KEY_ID", "b2-key-id")
+	check("AWS_SECRET_ACCESS_KEY", "b2-secret-key")
+	check("AWS_REGION", "us-west-004")
+	check("ALLOWED_CONNECT_SRC", "https://s3.us-west-004.backblazeb2.com")
+
+	wantAtt := BuildOpenDALS3URI(cfg.ReplicaBucket, cfg.ReplicaEndpoint, "us-west-004", "vaultwarden-storage/attachments", "STANDARD", false)
+	wantSends := BuildOpenDALS3URI(cfg.ReplicaBucket, cfg.ReplicaEndpoint, "us-west-004", "vaultwarden-storage/sends", "STANDARD", false)
+	wantCfg := BuildOpenDALS3URI(cfg.ReplicaBucket, cfg.ReplicaEndpoint, "us-west-004", "vaultwarden-storage/config.json", "STANDARD", false)
+
+	check("ATTACHMENTS_FOLDER", wantAtt)
+	check("SENDS_FOLDER", wantSends)
+	check("CONFIG_FILE", wantCfg)
+
+	if summary["attachments_folder"] != wantAtt || summary["sends_folder"] != wantSends || summary["config_file"] != wantCfg {
+		t.Errorf("unexpected s3 summary map: %+v", summary)
+	}
+}
+
+func TestBuildVaultwardenEnv_PreservesUserOverrides(t *testing.T) {
+	cfg := &Config{
+		ReplicaBucket:         "my-vault-bucket",
+		ReplicaEndpoint:       "https://acct.r2.cloudflarestorage.com",
+		LitestreamAccessKeyID: "default-key",
+		LitestreamSecretKey:   "default-secret",
+		DBPath:                "/data/db.sqlite3",
+		InternalPort:          "8081",
+		S3StorageEnabled:      true,
+		S3StoragePath:         "vaultwarden-storage",
+		S3StorageClass:        "STANDARD",
+		S3VirtualHostStyle:    false,
+	}
+
+	baseEnv := []string{
+		"AWS_ACCESS_KEY_ID=custom-aws-key",
+		"AWS_SECRET_ACCESS_KEY=custom-aws-secret",
+		"ATTACHMENTS_FOLDER=s3://other-bucket/custom-attachments?region=us-east-1",
+		"CONFIG_FILE=/data/config.json",
+		"ALLOWED_CONNECT_SRC=https://custom.example.com",
+	}
+
+	env, _ := buildVaultwardenEnv(baseEnv, cfg)
+
+	if got, _ := getEnvValueFromSlice(env, "AWS_ACCESS_KEY_ID"); got != "custom-aws-key" {
+		t.Errorf("AWS_ACCESS_KEY_ID overridden unexpectedly: %q", got)
+	}
+	if got, _ := getEnvValueFromSlice(env, "AWS_SECRET_ACCESS_KEY"); got != "custom-aws-secret" {
+		t.Errorf("AWS_SECRET_ACCESS_KEY overridden unexpectedly: %q", got)
+	}
+	if got, _ := getEnvValueFromSlice(env, "ATTACHMENTS_FOLDER"); got != "s3://other-bucket/custom-attachments?region=us-east-1" {
+		t.Errorf("ATTACHMENTS_FOLDER overridden unexpectedly: %q", got)
+	}
+	if got, _ := getEnvValueFromSlice(env, "CONFIG_FILE"); got != "/data/config.json" {
+		t.Errorf("CONFIG_FILE overridden unexpectedly: %q", got)
+	}
+	if got, _ := getEnvValueFromSlice(env, "SENDS_FOLDER"); !strings.HasPrefix(got, "s3://my-vault-bucket/vaultwarden-storage/sends?") {
+		t.Errorf("expected SENDS_FOLDER to default to S3 subpath, got %q", got)
+	}
+	if got, _ := getEnvValueFromSlice(env, "ALLOWED_CONNECT_SRC"); got != "https://custom.example.com https://acct.r2.cloudflarestorage.com" {
+		t.Errorf("expected ALLOWED_CONNECT_SRC to preserve existing entry and append S3 origin, got %q", got)
+	}
+}
+
+func TestBuildVaultwardenEnv_DisabledOrHTTP(t *testing.T) {
+	// 1. Disabled S3 storage should not inject S3 env vars
+	cfgDisabled := &Config{
+		ReplicaBucket:         "my-bucket",
+		ReplicaEndpoint:       "s3.us-west-004.backblazeb2.com",
+		LitestreamAccessKeyID: "key",
+		LitestreamSecretKey:   "secret",
+		InternalPort:          "8081",
+		S3StorageEnabled:      false,
+	}
+	envDisabled, summary := buildVaultwardenEnv(nil, cfgDisabled)
+	if len(summary) != 0 {
+		t.Errorf("expected empty summary when S3 disabled, got %+v", summary)
+	}
+	for _, key := range []string{"ATTACHMENTS_FOLDER", "SENDS_FOLDER", "CONFIG_FILE", "AWS_ACCESS_KEY_ID", "ALLOWED_CONNECT_SRC"} {
+		if _, ok := getEnvValueFromSlice(envDisabled, key); ok {
+			t.Errorf("did not expect %s to be set when S3_STORAGE_ENABLED=false", key)
+		}
+	}
+
+	// 2. HTTP endpoint must not inject non-HTTPS ALLOWED_CONNECT_SRC
+	cfgHTTP := &Config{
+		ReplicaBucket:         "local-bucket",
+		ReplicaEndpoint:       "http://127.0.0.1:9000",
+		LitestreamAccessKeyID: "minio",
+		LitestreamSecretKey:   "minio123",
+		InternalPort:          "8081",
+		S3StorageEnabled:      true,
+		S3StoragePath:         "vaultwarden-storage",
+		S3StorageClass:        "STANDARD",
+	}
+	envHTTP, _ := buildVaultwardenEnv(nil, cfgHTTP)
+	if _, ok := getEnvValueFromSlice(envHTTP, "ALLOWED_CONNECT_SRC"); ok {
+		t.Errorf("HTTP endpoint must not be added to ALLOWED_CONNECT_SRC")
+	}
+	if got, _ := getEnvValueFromSlice(envHTTP, "ATTACHMENTS_FOLDER"); !strings.HasPrefix(got, "s3://local-bucket/vaultwarden-storage/attachments?") {
+		t.Errorf("expected HTTP MinIO S3 URI for ATTACHMENTS_FOLDER, got %q", got)
+	}
 }
 
 func TestLoadConfig_L0RetentionCheckInterval(t *testing.T) {
@@ -554,6 +743,16 @@ func setupMockBinaries(t *testing.T, tmpDir string) (string, string) {
 	return mockLSPath, mockVWPath
 }
 
+func shortSocketPath(t *testing.T, name string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "vw-sock-*")
+	if err != nil {
+		t.Fatalf("failed to create short socket temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, name)
+}
+
 func TestRunDualProcess_SignalHandling(t *testing.T) {
 	tmpDir := t.TempDir()
 	mockLS, mockVW := setupMockBinaries(t, tmpDir)
@@ -561,7 +760,7 @@ func TestRunDualProcess_SignalHandling(t *testing.T) {
 	dbPath := filepath.Join(tmpDir, "db.sqlite3")
 	_ = os.WriteFile(dbPath, []byte("test db content"), 0644)
 
-	socketPath := filepath.Join(tmpDir, "litestream.sock")
+	socketPath := shortSocketPath(t, "litestream.sock")
 	t.Setenv("LITESTREAM_SOCKET_PATH", socketPath)
 
 	mockPort := "8095"
@@ -611,7 +810,7 @@ func TestRunDualProcess_LitestreamCrash(t *testing.T) {
 		t.Fatalf("failed to write mock crash litestream: %v", err)
 	}
 
-	socketPath := filepath.Join(tmpDir, "litestream.sock")
+	socketPath := shortSocketPath(t, "crash.sock")
 	t.Setenv("LITESTREAM_SOCKET_PATH", socketPath)
 
 	cfg := &Config{

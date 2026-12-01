@@ -13,7 +13,7 @@ This guide covers production operations, disaster recovery, real-time push notif
 5. [WebAuthn, Passkeys & Custom Domains](#5-webauthn-passkeys--custom-domains)
 6. [Safe Zero-Conflict Deployments](#6-safe-zero-conflict-deployments)
 7. [Email & SMTP Configuration](#7-email--smtp-configuration)
-8. [Data Durability & Ephemeral Storage Limitations](#8-data-durability--ephemeral-storage-limitations)
+8. [Data Durability & Native S3 File Storage](#8-data-durability--native-s3-file-storage)
 9. [Admin Token Security & Argon2 PHC Hashes](#9-admin-token-security--argon2-phc-hashes)
 10. [Subpath / Subdir Deployment (Defense-in-Depth)](#10-subpath--subdir-deployment-defense-in-depth)
 11. [Strict Host Validation & Scanner Mitigation](#11-strict-host-validation--scanner-mitigation)
@@ -78,7 +78,7 @@ Install the [Litestream CLI](https://litestream.io/install/):
 brew install litestream
 
 # Linux (Debian/Ubuntu)
-curl -L -o litestream.deb https://github.com/benbjohnson/litestream/releases/download/v0.5.17/litestream-v0.5.17-linux-amd64.deb
+curl -L -o litestream.deb https://github.com/benbjohnson/litestream/releases/download/v0.5.18/litestream-v0.5.18-linux-amd64.deb
 sudo dpkg -i litestream.deb
 ```
 
@@ -287,13 +287,76 @@ gcloud run services update vaultwarden \
 
 ---
 
-## 8. Data Durability & Ephemeral Storage Limitations
+## 8. Data Durability & Native S3 File Storage
 
-> [!CAUTION]
-> **Ephemeral Storage Notice:**
-> - **Durable Data (Replicated to S3):** All credentials, logins, secure notes, credit cards, identities, TOTP seeds, organizations, collections, and user accounts stored in SQLite are continuously streamed to S3 and survive cold starts.
-> - **Ephemeral Data (Not Replicated):** Binary file attachments (`/data/attachments`) and Bitwarden Send file drops (`/data/sends`) stored on the container filesystem are **temporary**. When Cloud Run scales to zero, local disk storage is reclaimed.
-> - **Recommendation:** If you require binary file attachments, store sensitive files in an external encrypted cloud drive (e.g. Cryptomator with B2/R2) and link references in Vaultwarden secure notes.
+Vaultwarden is compiled from source with `--features sqlite,s3` (Apache OpenDAL), and the Supervisor automatically configures persistent S3 subpaths inside your existing `REPLICA_BUCKET` using your existing `REPLICA_ENDPOINT` and `LITESTREAM_*` credentials.
+
+### S3 Bucket Layout (Defaults)
+
+```text
+s3://<REPLICA_BUCKET>/
+├── vaultwarden-db/              # REPLICA_PATH (Litestream + encrypted RSA key)
+│   ├── ltx/...                  # Real-time SQLite WAL frames & snapshots
+│   └── rsa_key.pem.enc          # AES-256-GCM encrypted JWT signing key
+└── vaultwarden-storage/         # S3_STORAGE_PATH (Vaultwarden native OpenDAL S3)
+    ├── attachments/             # Encrypted vault file attachments (ATTACHMENTS_FOLDER)
+    ├── sends/                   # Encrypted Bitwarden Send files (SENDS_FOLDER)
+    └── config.json              # /admin UI configuration overrides (CONFIG_FILE, created on save)
+```
+
+### What Is Durable vs. Ephemeral
+
+- **Durable in S3:**
+  - **SQLite Database (`/data/db.sqlite3`):** Continuously replicated via Litestream (`REPLICA_PATH`).
+  - **RSA Signing Key (`/data/rsa_key.pem`):** Encrypted via AES-256-GCM and stored at `<REPLICA_PATH>/rsa_key.pem.enc`.
+  - **File Attachments (`ATTACHMENTS_FOLDER`):** Streamed directly to S3 under `<S3_STORAGE_PATH>/attachments`.
+  - **Bitwarden Sends (`SENDS_FOLDER`):** Streamed directly to S3 under `<S3_STORAGE_PATH>/sends`.
+  - **Admin UI Settings (`CONFIG_FILE`):** Saved directly to `<S3_STORAGE_PATH>/config.json` when modified in `/admin`.
+- **Intentionally Local / Ephemeral (`/data`):**
+  - **Favicon Cache (`ICON_CACHE_FOLDER=/data/icon_cache`):** Kept local so browsing your vault does not generate high-volume S3 `HEAD`/`GET`/`PUT` calls; icons are re-fetched automatically after cold starts.
+  - **Upload Staging (`TMP_FOLDER=/data/tmp`):** Used briefly while streaming incoming uploads into S3 and immediately reclaimed. Stored files consume **zero** container RAM.
+
+### Presigned Downloads, CSP & Bucket CORS (Web Vault)
+
+When clients download an attachment or Send file from S3, Vaultwarden generates a short-lived **presigned S3 GET URL** (1 minute for attachments, 5 minutes for Sends), allowing clients to download directly from S3 without consuming Cloud Run egress or container memory.
+
+- **CSP (`ALLOWED_CONNECT_SRC`):** Handled automatically — the Supervisor appends your HTTPS S3 endpoint origin to `ALLOWED_CONNECT_SRC` so Web Vault browsers are allowed to fetch presigned URLs.
+- **S3 Bucket CORS:** Browser-based downloads (Web Vault) require your S3 bucket to allow cross-origin `GET` requests from your `DOMAIN`:
+
+#### Backblaze B2 (S3-Compatible CORS Rule)
+Configure a CORS rule on your bucket (via B2 Console or `b2 bucket update --cors-rules`):
+```json
+[
+  {
+    "corsRuleName": "vaultwarden-web-downloads",
+    "allowedOrigins": ["https://vault.example.com"],
+    "allowedOperations": ["s3_get", "s3_head"],
+    "allowedHeaders": ["*"],
+    "exposeHeaders": ["ETag", "Content-Length", "Content-Type"],
+    "maxAgeSeconds": 3600
+  }
+]
+```
+
+#### Cloudflare R2 / AWS S3 CORS Policy
+```json
+[
+  {
+    "AllowedOrigins": ["https://vault.example.com"],
+    "AllowedMethods": ["GET", "HEAD"],
+    "AllowedHeaders": ["*"],
+    "ExposeHeaders": ["ETag", "Content-Length", "Content-Type"],
+    "MaxAgeSeconds": 3600
+  }
+]
+```
+
+### Customization & Opt-Out
+
+- Change subpath prefix: set `S3_STORAGE_PATH=my-org/vault-files`.
+- Use AWS S3 Intelligent-Tiering or virtual-host style: set `S3_STORAGE_CLASS=INTELLIGENT_TIERING` and/or `S3_VIRTUAL_HOST_STYLE=true`.
+- Override individual targets: explicitly setting `ATTACHMENTS_FOLDER`, `SENDS_FOLDER`, `CONFIG_FILE`, or `AWS_*` takes precedence over Supervisor defaults.
+- Disable automatic S3 file storage: set `S3_STORAGE_ENABLED=false`.
 
 ---
 

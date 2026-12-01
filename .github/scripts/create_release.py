@@ -118,8 +118,10 @@ def parse_release_metadata(release: dict[str, Any]) -> dict[str, str]:
         "sha": "",
         "vw_version": "",
         "vw_digest": "",
+        "vw_features": "",
         "litestream_version": "",
         "go_version": "",
+        "rust_version": "",
         "fingerprint": "",
     }
 
@@ -129,7 +131,16 @@ def parse_release_metadata(release: dict[str, Any]) -> dict[str, str]:
         try:
             parsed = json.loads(m_comment.group(1))
             if isinstance(parsed, dict):
-                for key in ("sha", "vw_version", "vw_digest", "litestream_version", "go_version", "fingerprint"):
+                for key in (
+                    "sha",
+                    "vw_version",
+                    "vw_digest",
+                    "vw_features",
+                    "litestream_version",
+                    "go_version",
+                    "rust_version",
+                    "fingerprint",
+                ):
                     val = str(parsed.get(key, "") or "").strip()
                     if val:
                         meta[key] = val
@@ -382,6 +393,7 @@ def compute_changes(
     curr_vw_dig = current.get("vw_digest", "")
     curr_ls_ver = current.get("litestream_version", "")
     curr_go_ver = current.get("go_version", "")
+    curr_rust_ver = current.get("rust_version", "")
     curr_sha = current.get("sha", "")
 
     if not previous:
@@ -390,10 +402,12 @@ def compute_changes(
             "vw_updated": True,
             "ls_updated": True,
             "go_updated": False,
+            "rust_updated": False,
             "code_updated": bool(repo_commits),
             "prev_vw_display": "—",
             "prev_ls_display": "—",
             "prev_go_display": "—",
+            "prev_rust_display": "—",
             "prev_sha_display": "—",
         }
 
@@ -401,6 +415,7 @@ def compute_changes(
     prev_vw_dig = previous.get("vw_digest", "")
     prev_ls_ver = previous.get("litestream_version", "")
     prev_go_ver = previous.get("go_version", "")
+    prev_rust_ver = previous.get("rust_version", "")
     prev_sha = previous.get("sha", "")
 
     # Vaultwarden change check
@@ -417,6 +432,7 @@ def compute_changes(
 
     ls_updated = bool(prev_ls_ver and curr_ls_ver and prev_ls_ver != curr_ls_ver)
     go_updated = bool(prev_go_ver and curr_go_ver and prev_go_ver != curr_go_ver)
+    rust_updated = bool(prev_rust_ver and curr_rust_ver and prev_rust_ver != curr_rust_ver)
 
     if prev_sha and curr_sha:
         code_updated = not (
@@ -436,6 +452,7 @@ def compute_changes(
 
     prev_ls_display = f"`v{prev_ls_ver}`" if prev_ls_ver else "—"
     prev_go_display = f"`{prev_go_ver}`" if prev_go_ver else "—"
+    prev_rust_display = f"`{prev_rust_ver}`" if prev_rust_ver else "—"
     prev_sha_display = f"`{prev_sha[:7]}`" if prev_sha else "—"
 
     return {
@@ -444,14 +461,17 @@ def compute_changes(
         "prev_vw_ver": prev_vw_ver,
         "prev_ls_ver": prev_ls_ver,
         "prev_go_ver": prev_go_ver,
+        "prev_rust_ver": prev_rust_ver,
         "prev_sha": prev_sha,
         "vw_updated": vw_updated,
         "ls_updated": ls_updated,
         "go_updated": go_updated,
+        "rust_updated": rust_updated,
         "code_updated": code_updated,
         "prev_vw_display": prev_vw_display,
         "prev_ls_display": prev_ls_display,
         "prev_go_display": prev_go_display,
+        "prev_rust_display": prev_rust_display,
         "prev_sha_display": prev_sha_display,
     }
 
@@ -551,19 +571,27 @@ def build_release_notes(
     sha = current.get("sha", "")
     vw_ver = current.get("vw_version", "") or vw_release.get("version", "")
     vw_digest = current.get("vw_digest", "")
+    vw_features = current.get("vw_features", "")
     ls_ver = current.get("litestream_version", "") or ls_release.get("version", "")
     go_ver = current.get("go_version", "")
+    rust_ver = current.get("rust_version", "")
     upstream_fp = current.get("fingerprint", "")
 
     vw_url = vw_release.get("html_url") or f"https://github.com/{VAULTWARDEN_REPO}/releases"
     ls_url = ls_release.get("html_url") or f"https://github.com/{LITESTREAM_REPO}/releases"
 
     vw_current_cell = f"[`v{vw_ver}`]({vw_url})" if vw_ver else "`vaultwarden/server:latest`"
+    vw_meta_parts: list[str] = []
+    if vw_features:
+        vw_meta_parts.append(f"`{vw_features}`")
     if vw_digest:
-        vw_current_cell += f" (`{short_digest(vw_digest)}`)"
+        vw_meta_parts.append(f"`{short_digest(vw_digest)}`")
+    if vw_meta_parts:
+        vw_current_cell += f" ({', '.join(vw_meta_parts)})"
 
     ls_current_cell = f"[`v{ls_ver}`]({ls_url})" if ls_ver else "—"
     go_current_cell = f"`{go_ver}`" if go_ver else "—"
+    rust_current_cell = f"`{rust_ver}`" if rust_ver else "—"
     sha_current_cell = f"[`{sha[:7]}`](https://github.com/{repo}/commit/{sha})" if sha else "—"
 
     has_prev = bool(changes.get("has_previous"))
@@ -588,12 +616,18 @@ def build_release_notes(
         f"| **Vaultwarden** | {vw_current_cell} | {changes.get('prev_vw_display', '—')} | {status_badge(bool(changes.get('vw_updated')))} |",
         f"| **Litestream** | {ls_current_cell} | {changes.get('prev_ls_display', '—')} | {status_badge(bool(changes.get('ls_updated')))} |",
         f"| **Go Toolchain** | {go_current_cell} | {changes.get('prev_go_display', '—')} | {status_badge(bool(changes.get('go_updated')))} |",
+    ]
+    if rust_ver:
+        lines.append(
+            f"| **Rust Toolchain** | {rust_current_cell} | {changes.get('prev_rust_display', '—')} | {status_badge(bool(changes.get('rust_updated')))} |"
+        )
+    lines.extend([
         f"| **Supervisor Commit** | {sha_current_cell} | {changes.get('prev_sha_display', '—')} | {code_status} |",
         "",
         "```bash",
         f"docker pull ghcr.io/{repo.lower()}:{tag}",
         "```",
-    ]
+    ])
 
     # Repository commits section (when repository code changed)
     if changes.get("code_updated") and repo_commits:
@@ -670,6 +704,10 @@ def build_release_notes(
         "go_version": go_ver,
         "fingerprint": upstream_fp,
     }
+    if vw_features:
+        metadata_payload["vw_features"] = vw_features
+    if rust_ver:
+        metadata_payload["rust_version"] = rust_ver
     lines.extend([
         "",
         f"<!-- release-metadata: {json.dumps(metadata_payload, sort_keys=True)} -->",
@@ -685,10 +723,12 @@ def main() -> int:
     ref = os.environ.get("GITHUB_REF", "").strip()
     custom_tag = os.environ.get("TAG_NAME", "").strip()
 
-    litestream_ver = os.environ.get("LITESTREAM_VERSION", "0.5.17").strip().lstrip("v")
+    litestream_ver = os.environ.get("LITESTREAM_VERSION", "0.5.18").strip().lstrip("v")
     vw_version = os.environ.get("VAULTWARDEN_VERSION", "").strip().lstrip("v")
     vw_digest = os.environ.get("VAULTWARDEN_DIGEST", "").strip()
+    vw_features = os.environ.get("VAULTWARDEN_FEATURES", "sqlite,s3").strip()
     go_ver = os.environ.get("GO_VERSION", "stable").strip()
+    rust_ver = os.environ.get("RUST_VERSION", "").strip()
     upstream_fp = os.environ.get("UPSTREAM_FINGERPRINT", "").strip()
 
     if not token:
@@ -725,8 +765,10 @@ def main() -> int:
         "sha": sha,
         "vw_version": vw_version,
         "vw_digest": vw_digest,
+        "vw_features": vw_features,
         "litestream_version": litestream_ver,
         "go_version": go_ver,
+        "rust_version": rust_ver,
         "fingerprint": upstream_fp,
     }
 

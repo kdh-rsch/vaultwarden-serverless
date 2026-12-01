@@ -15,7 +15,18 @@ REPLICA_BUCKET="your-b2-bucket"
 REPLICA_ENDPOINT="s3.us-west-004.backblazeb2.com" # Hostname without protocol
 LITESTREAM_ACCESS_KEY_ID="your-key-id"
 LITESTREAM_SECRET_ACCESS_KEY="your-app-key"
-# REPLICA_REGION="us-west-004" # Optional for AWS S3
+# REPLICA_REGION="us-west-004" # Optional (auto-detected for B2/R2/AWS)
+
+# Native S3 File Storage (OpenDAL: attachments, sends, and /admin config.json)
+# Enabled by default under s3://${REPLICA_BUCKET}/vaultwarden-storage/...
+# S3_STORAGE_ENABLED="true"
+# S3_STORAGE_PATH="vaultwarden-storage"
+# S3_STORAGE_CLASS="STANDARD"        # Use INTELLIGENT_TIERING only on native AWS S3
+# S3_VIRTUAL_HOST_STYLE="false"      # Path-style works across B2, R2, MinIO, and AWS S3
+S3_STORAGE_ENABLED="${S3_STORAGE_ENABLED:-}"
+S3_STORAGE_PATH="${S3_STORAGE_PATH:-}"
+S3_STORAGE_CLASS="${S3_STORAGE_CLASS:-}"
+S3_VIRTUAL_HOST_STYLE="${S3_VIRTUAL_HOST_STYLE:-}"
 
 # Vaultwarden feature toggles
 SIGNUPS_ALLOWED="true" # Set to false after creating your initial admin/user account
@@ -68,6 +79,22 @@ fi
 
 if [[ -n "${RSA_PASSPHRASE}" ]]; then
   ENV_FLAGS+=("--set-env-vars=RSA_PASSPHRASE=${RSA_PASSPHRASE}")
+fi
+
+if [[ -n "${S3_STORAGE_ENABLED}" ]]; then
+  ENV_FLAGS+=("--set-env-vars=S3_STORAGE_ENABLED=${S3_STORAGE_ENABLED}")
+fi
+
+if [[ -n "${S3_STORAGE_PATH}" ]]; then
+  ENV_FLAGS+=("--set-env-vars=S3_STORAGE_PATH=${S3_STORAGE_PATH}")
+fi
+
+if [[ -n "${S3_STORAGE_CLASS}" ]]; then
+  ENV_FLAGS+=("--set-env-vars=S3_STORAGE_CLASS=${S3_STORAGE_CLASS}")
+fi
+
+if [[ -n "${S3_VIRTUAL_HOST_STYLE}" ]]; then
+  ENV_FLAGS+=("--set-env-vars=S3_VIRTUAL_HOST_STYLE=${S3_VIRTUAL_HOST_STYLE}")
 fi
 
 if [[ -n "${ADMIN_TOKEN}" ]]; then

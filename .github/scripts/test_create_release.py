@@ -174,6 +174,44 @@ class TestCreateRelease(unittest.TestCase):
         self.assertNotIn("Security & Verification Highlights", notes)
         self.assertNotIn("Supported Architectures", notes)
 
+    def test_release_notes_include_rust_and_s3_features(self):
+        prev = {
+            "tag": "update-20261110-190052",
+            "sha": "6a5dadcee1f0490297a132e6cba1e77357b4a952",
+            "vw_version": "1.37.5",
+            "vw_digest": "sha256:4fe17f415f90",
+            "litestream_version": "0.5.18",
+            "go_version": "go1.27.4",
+            "rust_version": "1.99.0",
+            "fingerprint": "oldfp",
+        }
+        curr = {
+            "sha": "7b6ebedee1f0490297a132e6cba1e77357b4a952",
+            "vw_version": "1.37.5",
+            "vw_digest": "sha256:4fe17f415f90",
+            "vw_features": "sqlite,s3",
+            "litestream_version": "0.5.18",
+            "go_version": "go1.27.4",
+            "rust_version": "1.99.1",
+            "fingerprint": "newfp",
+        }
+        changes = cr.compute_changes(curr, prev, [])
+        self.assertTrue(changes["rust_updated"])
+        notes = cr.build_release_notes(
+            repo="kdh-rsch/vaultwarden-serverless",
+            tag="update-20261202-000000",
+            current=curr,
+            changes=changes,
+            repo_commits=[],
+            vw_release={"version": "1.37.5", "html_url": "https://github.com/dani-garcia/vaultwarden/releases/tag/1.37.5", "body": ""},
+            ls_release={"version": "0.5.18", "html_url": "https://github.com/benbjohnson/litestream/releases/tag/v0.5.18", "body": ""},
+        )
+        self.assertIn("`sqlite,s3`", notes)
+        self.assertIn("| **Rust Toolchain** | `1.99.1` | `1.99.0` | ⬆️ Updated |", notes)
+        parsed = cr.parse_release_metadata({"tag_name": "update-20261202-000000", "body": notes})
+        self.assertEqual(parsed["vw_features"], "sqlite,s3")
+        self.assertEqual(parsed["rust_version"], "1.99.1")
+
 
 if __name__ == "__main__":
     unittest.main()
