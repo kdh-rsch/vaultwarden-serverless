@@ -18,6 +18,7 @@ Self-hosted [Vaultwarden](https://github.com/dani-garcia/vaultwarden) on **Googl
 - **Client IP Sanitization (XFF):** Sanitizes `X-Forwarded-For` and sets clean `X-Real-IP` headers so Vaultwarden rate-limiting and brute-force protection receive accurate client IPs without proxy hop confusion.
 - **Persistent Sessions (Zero-Config RSA):** Generates a 2048-bit RSA key on initial boot, encrypts it via AES-256-GCM, and persists it in your S3 bucket. Mobile and browser extension sessions stay logged in across cold starts without manual key configuration.
 - **Native S3 File Storage (Apache OpenDAL):** Builds Vaultwarden from source with `--features sqlite,s3` and automatically configures `ATTACHMENTS_FOLDER`, `SENDS_FOLDER`, and `CONFIG_FILE` under an S3 subpath (`vaultwarden-storage/...`) in your existing bucket. Attachments, Bitwarden Sends, and `/admin` settings persist across scale-to-zero with direct presigned downloads and automatic CSP `ALLOWED_CONNECT_SRC` injection.
+- **SLSA v1.0 Build L2 Provenance:** Published GHCR images include Sigstore/OIDC-signed SLSA v1.0 build provenance attestations (`gh attestation verify oci://ghcr.io/kdh-rsch/vaultwarden-serverless:latest --repo kdh-rsch/vaultwarden-serverless`).
 - **Static Supervisor Binary:** Supervisor is compiled with `CGO_ENABLED=0` using the latest stable Go toolchain with zero external runtime dependencies.
 
 ---

@@ -119,9 +119,14 @@ def parse_release_metadata(release: dict[str, Any]) -> dict[str, str]:
         "vw_version": "",
         "vw_digest": "",
         "vw_features": "",
+        "web_vault_version": "",
+        "web_vault_digest": "",
         "litestream_version": "",
         "go_version": "",
         "rust_version": "",
+        "image_digest": "",
+        "attestation_url": "",
+        "attestation_id": "",
         "fingerprint": "",
     }
 
@@ -136,9 +141,14 @@ def parse_release_metadata(release: dict[str, Any]) -> dict[str, str]:
                     "vw_version",
                     "vw_digest",
                     "vw_features",
+                    "web_vault_version",
+                    "web_vault_digest",
                     "litestream_version",
                     "go_version",
                     "rust_version",
+                    "image_digest",
+                    "attestation_url",
+                    "attestation_id",
                     "fingerprint",
                 ):
                     val = str(parsed.get(key, "") or "").strip()
@@ -419,12 +429,9 @@ def compute_changes(
     prev_sha = previous.get("sha", "")
 
     # Vaultwarden change check
-    if prev_vw_dig and curr_vw_dig:
-        vw_updated = not digests_match(prev_vw_dig, curr_vw_dig)
-    elif prev_vw_ver and curr_vw_ver:
-        vw_updated = prev_vw_ver != curr_vw_ver
-    else:
-        vw_updated = False
+    ver_changed = bool(prev_vw_ver and curr_vw_ver and prev_vw_ver != curr_vw_ver)
+    dig_changed = bool(prev_vw_dig and curr_vw_dig and not digests_match(prev_vw_dig, curr_vw_dig))
+    vw_updated = ver_changed or dig_changed
 
     # If Vaultwarden digest did not change and legacy release lacked vw_version, infer same version
     if not vw_updated and not prev_vw_ver and curr_vw_ver:
@@ -572,9 +579,14 @@ def build_release_notes(
     vw_ver = current.get("vw_version", "") or vw_release.get("version", "")
     vw_digest = current.get("vw_digest", "")
     vw_features = current.get("vw_features", "")
+    web_vault_ver = current.get("web_vault_version", "")
+    web_vault_digest = current.get("web_vault_digest", "")
     ls_ver = current.get("litestream_version", "") or ls_release.get("version", "")
     go_ver = current.get("go_version", "")
     rust_ver = current.get("rust_version", "")
+    image_digest = current.get("image_digest", "")
+    attestation_url = current.get("attestation_url", "")
+    attestation_id = current.get("attestation_id", "")
     upstream_fp = current.get("fingerprint", "")
 
     vw_url = vw_release.get("html_url") or f"https://github.com/{VAULTWARDEN_REPO}/releases"
@@ -584,7 +596,9 @@ def build_release_notes(
     vw_meta_parts: list[str] = []
     if vw_features:
         vw_meta_parts.append(f"`{vw_features}`")
-    if vw_digest:
+    if web_vault_ver:
+        vw_meta_parts.append(f"web-vault `{web_vault_ver}`")
+    elif vw_digest:
         vw_meta_parts.append(f"`{short_digest(vw_digest)}`")
     if vw_meta_parts:
         vw_current_cell += f" ({', '.join(vw_meta_parts)})"
@@ -608,6 +622,7 @@ def build_release_notes(
         f"⬆️ {len(repo_commits)} commit(s)" if repo_commits else "⬆️ Updated",
     )
 
+    image_ref_base = f"ghcr.io/{repo.lower()}"
     lines: list[str] = [
         "### 📋 Component Manifest",
         "",
@@ -625,9 +640,29 @@ def build_release_notes(
         f"| **Supervisor Commit** | {sha_current_cell} | {changes.get('prev_sha_display', '—')} | {code_status} |",
         "",
         "```bash",
-        f"docker pull ghcr.io/{repo.lower()}:{tag}",
+        f"docker pull {image_ref_base}:{tag}",
         "```",
     ])
+
+    # SLSA v1.0 Build L2 Provenance Attestation section (factual digest, link & verification command)
+    if attestation_url or image_digest:
+        lines.extend([
+            "",
+            "### 🔒 Build Provenance (SLSA v1.0 Build L2)",
+            "",
+        ])
+        if image_digest:
+            lines.append(f"- **Image Digest:** `{image_digest}`")
+        if attestation_url:
+            att_label = f"`#{attestation_id}`" if attestation_id else "View Attestation"
+            lines.append(f"- **Attestation:** [{att_label}]({attestation_url})")
+        verify_target = f"oci://{image_ref_base}@{image_digest}" if image_digest else f"oci://{image_ref_base}:{tag}"
+        lines.extend([
+            "",
+            "```bash",
+            f"gh attestation verify {verify_target} --repo {repo}",
+            "```",
+        ])
 
     # Repository commits section (when repository code changed)
     if changes.get("code_updated") and repo_commits:
@@ -706,8 +741,18 @@ def build_release_notes(
     }
     if vw_features:
         metadata_payload["vw_features"] = vw_features
+    if web_vault_ver:
+        metadata_payload["web_vault_version"] = web_vault_ver
+    if web_vault_digest:
+        metadata_payload["web_vault_digest"] = web_vault_digest
     if rust_ver:
         metadata_payload["rust_version"] = rust_ver
+    if image_digest:
+        metadata_payload["image_digest"] = image_digest
+    if attestation_url:
+        metadata_payload["attestation_url"] = attestation_url
+    if attestation_id:
+        metadata_payload["attestation_id"] = attestation_id
     lines.extend([
         "",
         f"<!-- release-metadata: {json.dumps(metadata_payload, sort_keys=True)} -->",
@@ -727,8 +772,13 @@ def main() -> int:
     vw_version = os.environ.get("VAULTWARDEN_VERSION", "").strip().lstrip("v")
     vw_digest = os.environ.get("VAULTWARDEN_DIGEST", "").strip()
     vw_features = os.environ.get("VAULTWARDEN_FEATURES", "sqlite,s3").strip()
+    web_vault_ver = os.environ.get("WEB_VAULT_VERSION", "").strip()
+    web_vault_digest = os.environ.get("WEB_VAULT_DIGEST", "").strip()
     go_ver = os.environ.get("GO_VERSION", "stable").strip()
     rust_ver = os.environ.get("RUST_VERSION", "").strip()
+    image_digest = os.environ.get("IMAGE_DIGEST", "").strip()
+    attestation_url = os.environ.get("ATTESTATION_URL", "").strip()
+    attestation_id = os.environ.get("ATTESTATION_ID", "").strip()
     upstream_fp = os.environ.get("UPSTREAM_FINGERPRINT", "").strip()
 
     if not token:
@@ -766,9 +816,14 @@ def main() -> int:
         "vw_version": vw_version,
         "vw_digest": vw_digest,
         "vw_features": vw_features,
+        "web_vault_version": web_vault_ver,
+        "web_vault_digest": web_vault_digest,
         "litestream_version": litestream_ver,
         "go_version": go_ver,
         "rust_version": rust_ver,
+        "image_digest": image_digest,
+        "attestation_url": attestation_url,
+        "attestation_id": attestation_id,
         "fingerprint": upstream_fp,
     }
 

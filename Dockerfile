@@ -8,7 +8,8 @@ ARG GO_VERSION=1.27.4
 ARG RUST_VERSION=1.99.1
 ARG DEBIAN_VERSION=trixie
 ARG XX_VERSION=1.10.0
-ARG WEB_VAULT_SOURCE_IMAGE=vaultwarden/server
+ARG WEB_VAULT_IMAGE=docker.io/vaultwarden/web-vault
+ARG WEB_VAULT_DIGEST=sha256:7baaa7d5349742548b6c44e557c1512157b22010cdf314ccc399ffdcacb5eb52
 
 # Stage 1: Cross-compilation helpers for fast native multi-arch Rust builds
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:${XX_VERSION} AS xx
@@ -27,8 +28,8 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
 # Stage 3: Extract Litestream binary for target architecture
 FROM litestream/litestream:${LITESTREAM_VERSION} AS litestream-bin
 
-# Stage 4: Extract matched web-vault static assets from official Vaultwarden image
-FROM --platform=$BUILDPLATFORM ${WEB_VAULT_SOURCE_IMAGE}:${VAULTWARDEN_VERSION} AS web-vault-src
+# Stage 4: Extract matched web-vault static assets directly by immutable digest
+FROM --platform=linux/amd64 ${WEB_VAULT_IMAGE}@${WEB_VAULT_DIGEST} AS web-vault-src
 
 # Stage 5: Compile Vaultwarden from source with native S3 storage (Apache OpenDAL)
 FROM --platform=$BUILDPLATFORM rust:${RUST_VERSION}-slim-${DEBIAN_VERSION} AS vw-builder

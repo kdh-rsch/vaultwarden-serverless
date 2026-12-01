@@ -32,6 +32,7 @@ PINNED_GO_VERSION="$(dockerfile_arg GO_VERSION "1.27.4")"
 PINNED_RUST_VERSION="$(dockerfile_arg RUST_VERSION "1.99.1")"
 PINNED_DEBIAN_VERSION="$(dockerfile_arg DEBIAN_VERSION "trixie")"
 PINNED_XX_VERSION="$(dockerfile_arg XX_VERSION "1.10.0")"
+PINNED_WEB_VAULT_DIGEST="$(dockerfile_arg WEB_VAULT_DIGEST "sha256:7baaa7d5349742548b6c44e557c1512157b22010cdf314ccc399ffdcacb5eb52")"
 
 # --- Runtime defaults (overridable via env or CLI flags) ---
 IMAGE="${IMAGE:-vaultwarden-serverless}"
@@ -47,6 +48,7 @@ GO_VERSION="${GO_VERSION:-${PINNED_GO_VERSION}}"
 RUST_VERSION="${RUST_VERSION:-${PINNED_RUST_VERSION}}"
 DEBIAN_VERSION="${DEBIAN_VERSION:-${PINNED_DEBIAN_VERSION}}"
 XX_VERSION="${XX_VERSION:-${PINNED_XX_VERSION}}"
+WEB_VAULT_DIGEST="${WEB_VAULT_DIGEST:-${PINNED_WEB_VAULT_DIGEST}}"
 
 PLATFORMS="${PLATFORMS:-}"
 PUSH=false
@@ -59,6 +61,7 @@ CHECK_VERSIONS=false
 DRY_RUN=false
 EXPLICIT_RUST_VERSION=false
 EXPLICIT_VW_VERSION=false
+EXPLICIT_WEB_VAULT_DIGEST=false
 BUILDER_NAME="${BUILDX_BUILDER:-vw-serverless-builder}"
 
 usage() {
@@ -82,6 +85,7 @@ Options:
   --litestream-version <ver>   Litestream version (default: ${PINNED_LS_VERSION})
   --go-version <ver>           Go toolchain version (default: ${PINNED_GO_VERSION})
   --rust-version <ver>         Rust toolchain version (default: ${PINNED_RUST_VERSION})
+  --web-vault-digest <digest>  Immutable vaultwarden/web-vault sha256 digest
   --debian-version <codename>  Debian base codename (default: ${PINNED_DEBIAN_VERSION})
   --xx-version <ver>           tonistiigi/xx cross-compile helper version (default: ${PINNED_XX_VERSION})
   --no-cache                   Disable Docker build cache
@@ -124,6 +128,8 @@ while [[ $# -gt 0 ]]; do
       GO_VERSION="${2#go}"; shift 2 ;;
     --rust-version)
       RUST_VERSION="$2"; EXPLICIT_RUST_VERSION=true; shift 2 ;;
+    --web-vault-digest)
+      WEB_VAULT_DIGEST="$2"; EXPLICIT_WEB_VAULT_DIGEST=true; shift 2 ;;
     --debian-version)
       DEBIAN_VERSION="$2"; shift 2 ;;
     --xx-version)
@@ -197,6 +203,13 @@ fetch_vw_rust_version() {
   printf '%s' "${toml}" | sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
 }
 
+fetch_vw_web_vault_digest() {
+  local vw_ver="$1"
+  local yaml
+  yaml="$(curl -fsSL "https://raw.githubusercontent.com/dani-garcia/vaultwarden/${vw_ver}/docker/DockerSettings.yaml" 2>/dev/null || true)"
+  printf '%s' "${yaml}" | sed -n 's/^vault_image_digest:[[:space:]]*"\{0,1\}\(sha256:[0-9a-fA-F]*\)"\{0,1\}.*/\1/p' | head -n 1
+}
+
 fetch_latest_litestream_version() {
   local tag
   tag="$(github_curl "https://api.github.com/repos/benbjohnson/litestream/releases/latest" | json_extract "data.get('tag_name','')")"
@@ -224,20 +237,22 @@ if [[ "${CHECK_VERSIONS}" == "true" ]]; then
   log_info "Checking latest upstream component versions..."
   LATEST_VW="$(fetch_latest_vw_version)"
   LATEST_RUST="$(fetch_vw_rust_version "${LATEST_VW:-${PINNED_VW_VERSION}}")"
+  LATEST_WEB_VAULT="$(fetch_vw_web_vault_digest "${LATEST_VW:-${PINNED_VW_VERSION}}")"
   LATEST_LS="$(fetch_latest_litestream_version)"
   LATEST_GO="$(fetch_latest_go_version)"
 
-  printf '\n%-18s %-14s %-14s %s\n' "COMPONENT" "PINNED" "LATEST" "STATUS"
-  printf '%-18s %-14s %-14s %s\n' "---------" "------" "------" "------"
+  printf '\n%-18s %-22s %-22s %s\n' "COMPONENT" "PINNED" "LATEST" "STATUS"
+  printf '%-18s %-22s %-22s %s\n' "---------" "------" "------" "------"
   print_row() {
     local name="$1" pinned="$2" latest="$3"
     local status="up-to-date"
     if [[ -n "${latest}" && "${pinned}" != "${latest}" ]]; then
       status="update available"
     fi
-    printf '%-18s %-14s %-14s %s\n' "${name}" "${pinned}" "${latest:-unknown}" "${status}"
+    printf '%-18s %-22s %-22s %s\n' "${name}" "${pinned}" "${latest:-unknown}" "${status}"
   }
   print_row "Vaultwarden" "${PINNED_VW_VERSION}" "${LATEST_VW}"
+  print_row "Web Vault" "${PINNED_WEB_VAULT_DIGEST:0:19}..." "${LATEST_WEB_VAULT:+${LATEST_WEB_VAULT:0:19}...}"
   print_row "Rust (VW)" "${PINNED_RUST_VERSION}" "${LATEST_RUST}"
   print_row "Litestream" "${PINNED_LS_VERSION}" "${LATEST_LS}"
   print_row "Go" "${PINNED_GO_VERSION}" "${LATEST_GO}"
@@ -264,6 +279,14 @@ if [[ "${USE_LATEST}" == "true" ]]; then
       log_warn "Failed to resolve Rust toolchain for Vaultwarden ${VAULTWARDEN_VERSION}; keeping ${RUST_VERSION}"
     fi
   fi
+  if [[ "${EXPLICIT_WEB_VAULT_DIGEST}" == "false" ]]; then
+    resolved_wv="$(fetch_vw_web_vault_digest "${VAULTWARDEN_VERSION}")"
+    if [[ -n "${resolved_wv}" ]]; then
+      WEB_VAULT_DIGEST="${resolved_wv}"
+    else
+      log_warn "Failed to resolve web-vault digest for Vaultwarden ${VAULTWARDEN_VERSION}; keeping ${WEB_VAULT_DIGEST}"
+    fi
+  fi
   resolved_ls="$(fetch_latest_litestream_version)"
   if [[ -n "${resolved_ls}" ]]; then
     LITESTREAM_VERSION="${resolved_ls}"
@@ -276,10 +299,18 @@ if [[ "${USE_LATEST}" == "true" ]]; then
   else
     log_warn "Failed to resolve latest Go version; keeping ${GO_VERSION}"
   fi
-elif [[ "${EXPLICIT_VW_VERSION}" == "true" && "${EXPLICIT_RUST_VERSION}" == "false" ]]; then
-  resolved_rust="$(fetch_vw_rust_version "${VAULTWARDEN_VERSION}")"
-  if [[ -n "${resolved_rust}" ]]; then
-    RUST_VERSION="${resolved_rust}"
+elif [[ "${EXPLICIT_VW_VERSION}" == "true" ]]; then
+  if [[ "${EXPLICIT_RUST_VERSION}" == "false" ]]; then
+    resolved_rust="$(fetch_vw_rust_version "${VAULTWARDEN_VERSION}")"
+    if [[ -n "${resolved_rust}" ]]; then
+      RUST_VERSION="${resolved_rust}"
+    fi
+  fi
+  if [[ "${EXPLICIT_WEB_VAULT_DIGEST}" == "false" ]]; then
+    resolved_wv="$(fetch_vw_web_vault_digest "${VAULTWARDEN_VERSION}")"
+    if [[ -n "${resolved_wv}" ]]; then
+      WEB_VAULT_DIGEST="${resolved_wv}"
+    fi
   fi
 fi
 
@@ -360,6 +391,7 @@ log_info "  Image:        ${IMAGE} (tags: ${TAGS[*]})"
 log_info "  Platforms:    ${PLATFORMS}"
 log_info "  Output mode:  $(if [[ "${PUSH}" == "true" ]]; then printf 'push'; else printf 'load'; fi)"
 log_info "  Vaultwarden:  v${VAULTWARDEN_VERSION} (features: ${VAULTWARDEN_FEATURES})"
+log_info "  Web Vault:    ${WEB_VAULT_DIGEST}"
 log_info "  Litestream:   v${LITESTREAM_VERSION}"
 log_info "  Go Toolchain: ${GO_VERSION}"
 log_info "  Rust (VW):    ${RUST_VERSION}"
@@ -378,6 +410,7 @@ BUILD_CMD=(
   --build-arg "RUST_VERSION=${RUST_VERSION}"
   --build-arg "DEBIAN_VERSION=${DEBIAN_VERSION}"
   --build-arg "XX_VERSION=${XX_VERSION}"
+  --build-arg "WEB_VAULT_DIGEST=${WEB_VAULT_DIGEST}"
   --label "org.opencontainers.image.title=vaultwarden-serverless"
   --label "org.opencontainers.image.description=Serverless Vaultwarden with native S3 storage (OpenDAL) and Litestream SQLite replication"
   --label "org.opencontainers.image.created=${BUILD_DATE}"

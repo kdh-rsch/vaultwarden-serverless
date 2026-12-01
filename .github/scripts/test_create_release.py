@@ -190,9 +190,14 @@ class TestCreateRelease(unittest.TestCase):
             "vw_version": "1.37.5",
             "vw_digest": "sha256:4fe17f415f90",
             "vw_features": "sqlite,s3",
+            "web_vault_version": "v2026.10.1",
+            "web_vault_digest": "sha256:7baaa7d5349742548b6c44e557c1512157b22010cdf314ccc399ffdcacb5eb52",
             "litestream_version": "0.5.18",
             "go_version": "go1.27.4",
             "rust_version": "1.99.1",
+            "image_digest": "sha256:deadbeef1234567890abcdef1234567890abcdef1234567890abcdef12345678",
+            "attestation_url": "https://github.com/kdh-rsch/vaultwarden-serverless/attestations/987654",
+            "attestation_id": "987654",
             "fingerprint": "newfp",
         }
         changes = cr.compute_changes(curr, prev, [])
@@ -207,10 +212,30 @@ class TestCreateRelease(unittest.TestCase):
             ls_release={"version": "0.5.18", "html_url": "https://github.com/benbjohnson/litestream/releases/tag/v0.5.18", "body": ""},
         )
         self.assertIn("`sqlite,s3`", notes)
+        self.assertIn("web-vault `v2026.10.1`", notes)
         self.assertIn("| **Rust Toolchain** | `1.99.1` | `1.99.0` | ⬆️ Updated |", notes)
+        self.assertIn("### 🔒 Build Provenance (SLSA v1.0 Build L2)", notes)
+        self.assertIn(
+            "- **Attestation:** [`#987654`](https://github.com/kdh-rsch/vaultwarden-serverless/attestations/987654)",
+            notes,
+        )
+        self.assertIn(
+            "gh attestation verify oci://ghcr.io/kdh-rsch/vaultwarden-serverless@sha256:deadbeef1234567890abcdef1234567890abcdef1234567890abcdef12345678 --repo kdh-rsch/vaultwarden-serverless",
+            notes,
+        )
         parsed = cr.parse_release_metadata({"tag_name": "update-20261202-000000", "body": notes})
         self.assertEqual(parsed["vw_features"], "sqlite,s3")
         self.assertEqual(parsed["rust_version"], "1.99.1")
+        self.assertEqual(parsed["web_vault_version"], "v2026.10.1")
+        self.assertEqual(
+            parsed["attestation_url"],
+            "https://github.com/kdh-rsch/vaultwarden-serverless/attestations/987654",
+        )
+        self.assertEqual(parsed["attestation_id"], "987654")
+        self.assertEqual(
+            parsed["image_digest"],
+            "sha256:deadbeef1234567890abcdef1234567890abcdef1234567890abcdef12345678",
+        )
 
 
 if __name__ == "__main__":
